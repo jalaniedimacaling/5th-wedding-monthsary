@@ -293,6 +293,9 @@ function updateConnectionState(isConnected, message) {
     shared.remoteInput = { left: false, right: false, jump: false };
     lastInputSignature = "";
     lastInputBroadcast = 0;
+    previousNetworkState = null;
+    networkStateReceivedAt = 0;
+    jumpWasPressed = [false, false];
     updateGameHud();
   }
 }
@@ -317,6 +320,8 @@ function closeConnection(clearFields = true) {
   shared.remoteInput = { left: false, right: false, jump: false };
   lastInputSignature = "";
   lastInputBroadcast = 0;
+  previousNetworkState = null;
+  networkStateReceivedAt = 0;
   $("enterGameBtn").disabled = true;
 
   if (clearFields) {
@@ -351,7 +356,6 @@ function createPeer() {
 
 function setupDataChannel(channel) {
   shared.channel = channel;
-
   channel.bufferedAmountLowThreshold = 16 * 1024;
 
   channel.onopen = () => {
@@ -576,9 +580,8 @@ function createInitialGameState() {
 shared.gameState = createInitialGameState();
 
 /* ============================================================
-   4. MULTIPLAYER PERFORMANCE SETTINGS
+   4. MULTIPLAYER PERFORMANCE & CLIENT PREDICTION
 ============================================================ */
-
 const STATE_SYNC_INTERVAL = 50;
 const HUD_UPDATE_INTERVAL = 250;
 const INPUT_HEARTBEAT_INTERVAL = 250;
@@ -603,10 +606,7 @@ function sendMessage(message) {
   const channel = shared.channel;
 
   if (!channel || channel.readyState !== "open") return false;
-
-  if (channel.bufferedAmount > MAX_BUFFERED_BYTES) {
-    return false;
-  }
+  if (channel.bufferedAmount > MAX_BUFFERED_BYTES) return false;
 
   try {
     channel.send(JSON.stringify(message));
@@ -619,20 +619,17 @@ function sendMessage(message) {
 
 /*
  * Player 2 sends changed controls immediately.
- * This avoids waiting for the next game-loop polling interval.
  */
 function sendPlayerInput(force = false) {
   if (isHost || !shared.connected) return false;
 
   const signature = getInputSignature();
 
-  if (!force && signature === lastInputSignature) {
-    return false;
-  }
+  if (!force && signature === lastInputSignature) return false;
 
   const sent = sendMessage({
     type: "player-input",
-    input: shared.localInput
+    input: { ...shared.localInput }
   });
 
   if (sent) {
@@ -643,6 +640,40 @@ function sendPlayerInput(force = false) {
   return sent;
 }
 
+/*
+ * Smoothly reconcile Player 2's local prediction with the
+ * authoritative position calculated by Player 1.
+ *
+ * Small differences are corrected gradually.
+ * Large differences, such as a respawn, are applied immediately.
+ */
+function reconcileGuestPlayer(authoritativePlayer) {
+  const localPlayer = shared.gameState.players[1];
+
+  const differenceX = authoritativePlayer.x - localPlayer.x;
+  const differenceY = authoritativePlayer.y - localPlayer.y;
+  const distance = Math.hypot(differenceX, differenceY);
+
+  if (distance > 90) {
+    Object.assign(localPlayer, authoritativePlayer);
+    jumpWasPressed[1] = shared.localInput.jump;
+    return;
+  }
+
+  localPlayer.x += differenceX * 0.18;
+  localPlayer.y += differenceY * 0.18;
+
+  localPlayer.vy += (authoritativePlayer.vy - localPlayer.vy) * 0.2;
+  localPlayer.onGround = authoritativePlayer.onGround;
+  localPlayer.reachedGoal = authoritativePlayer.reachedGoal;
+  localPlayer.invulnerableUntil = authoritativePlayer.invulnerableUntil;
+}
+
+/*
+ * Network messages:
+ * - Player 2 sends control input to Player 1.
+ * - Player 1 sends authoritative shared game state to Player 2.
+ */
 function handleNetworkMessage(rawMessage) {
   try {
     const message = JSON.parse(rawMessage);
@@ -658,9 +689,11 @@ function handleNetworkMessage(rawMessage) {
 
     if (!isHost && message.type === "game-state") {
       const receivedAt = performance.now();
+      const previousState = shared.gameState;
 
-      if (shared.gameState) {
-        previousNetworkState = shared.gameState;
+      if (previousState) {
+        previousNetworkState = previousState;
+
         const interval = receivedAt - networkStateReceivedAt;
 
         if (networkStateReceivedAt > 0 && interval > 0) {
@@ -668,7 +701,22 @@ function handleNetworkMessage(rawMessage) {
         }
       }
 
+      /*
+       * Preserve Player 2's locally simulated character.
+       * Shared data such as hearts, lives, hazards and timer
+       * still comes from Player 1.
+       */
+      const predictedPlayer = previousState
+        ? { ...previousState.players[1] }
+        : { ...message.state.players[1] };
+
       shared.gameState = message.state;
+
+      if (previousState) {
+        shared.gameState.players[1] = predictedPlayer;
+        reconcileGuestPlayer(message.state.players[1]);
+      }
+
       networkStateReceivedAt = receivedAt;
 
       if (receivedAt - lastHudUpdate >= HUD_UPDATE_INTERVAL) {
@@ -689,6 +737,7 @@ function handleNetworkMessage(rawMessage) {
       shared.gameState = createInitialGameState();
       previousNetworkState = null;
       networkStateReceivedAt = 0;
+      jumpWasPressed = [false, false];
       updateCamera(true);
       updateGameHud();
       $("victoryOverlay").style.display = "none";
@@ -699,6 +748,11 @@ function handleNetworkMessage(rawMessage) {
   }
 }
 
+/*
+ * Interpolate Player 1 and hazards between host snapshots.
+ * Player 2 is never interpolated because their character is
+ * already being simulated locally.
+ */
 function getRenderState(time) {
   const current = shared.gameState;
 
@@ -711,8 +765,9 @@ function getRenderState(time) {
   ));
 
   const players = current.players.map((player, index) => {
-    const previous = previousNetworkState.players[index];
+    if (index === 1) return player;
 
+    const previous = previousNetworkState.players[index];
     if (!previous) return player;
 
     return {
@@ -724,7 +779,6 @@ function getRenderState(time) {
 
   const interpolatedHazards = current.hazards.map((hazard, index) => {
     const previous = previousNetworkState.hazards[index];
-
     if (!previous) return hazard;
 
     return {
@@ -849,6 +903,34 @@ function loseLife(player, time) {
   }
 }
 
+/*
+ * Player 2's local prediction.
+ *
+ * This updates only Player 2's own character.
+ * Player 1 remains responsible for shared game logic.
+ */
+function updateGuestPrediction(delta) {
+  if (
+    isHost ||
+    !shared.connected ||
+    !shared.gameState ||
+    shared.gameState.won ||
+    shared.gameState.lost
+  ) return;
+
+  movePlayer(
+    shared.gameState.players[1],
+    shared.localInput,
+    1,
+    delta
+  );
+}
+
+/*
+ * Host-authoritative simulation.
+ * Player 1 controls Player 1 locally and Player 2 through
+ * the input messages received from Player 2.
+ */
 function updateHostGame(delta, time) {
   if (!shared.connected || !isHost || !shared.gameState || shared.gameState.won || shared.gameState.lost) return;
 
@@ -1569,10 +1651,24 @@ function gameLoop(time) {
 
   if (isHost) {
     updateHostGame(delta, time);
-  } else if (shared.connected && shared.channel && shared.channel.readyState === "open") {
-    // Only send periodic heartbeats as a fallback.
-    // Actual control changes are already sent immediately by setInput().
-    if (time - lastInputBroadcast >= INPUT_HEARTBEAT_INTERVAL) {
+  } else {
+    /*
+     * Player 2 simulates their own character locally.
+     * This happens every animation frame, not after a
+     * network response from Player 1.
+     */
+    updateGuestPrediction(delta);
+
+    /*
+     * Periodic input heartbeat is only a fallback.
+     * Normal key and touch changes are sent immediately.
+     */
+    if (
+      shared.connected &&
+      shared.channel &&
+      shared.channel.readyState === "open" &&
+      time - lastInputBroadcast >= INPUT_HEARTBEAT_INTERVAL
+    ) {
       sendPlayerInput(true);
     }
   }
