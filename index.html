@@ -292,10 +292,8 @@ function updateConnectionState(isConnected, message) {
     previousNetworkState = null;
     networkStateReceivedAt = 0;
     jumpWasPressed = [false, false];
-    jumpBufferUntil = [0, 0];
     pendingGuestHearts.clear();
     pendingGuestGoal = false;
-    pendingGuestHitUntil = 0;
     updateGameHud();
   }
 }
@@ -322,11 +320,8 @@ function closeConnection(clearFields = true) {
   lastInputBroadcast = 0;
   previousNetworkState = null;
   networkStateReceivedAt = 0;
-  jumpWasPressed = [false, false];
-  jumpBufferUntil = [0, 0];
   pendingGuestHearts.clear();
   pendingGuestGoal = false;
-  pendingGuestHitUntil = 0;
   $("enterGameBtn").disabled = true;
 
   if (clearFields) {
@@ -560,8 +555,8 @@ function updateCamera(snap = false) {
 function createInitialGameState() {
   return {
     players: [
-      { x: 35, y: 420, vy: 0, onGround: false, spawnX: 35, spawnY: 420, reachedGoal: false, invulnerableUntil: 0 },
-      { x: 82, y: 420, vy: 0, onGround: false, spawnX: 82, spawnY: 420, reachedGoal: false, invulnerableUntil: 0 }
+      { x: 35, y: 420, vy: 0, onGround: false, spawnX: 35, spawnY: 420, reachedGoal: false, invulnerableUntil: 0, hitSequence: 0 },
+      { x: 82, y: 420, vy: 0, onGround: false, spawnX: 82, spawnY: 420, reachedGoal: false, invulnerableUntil: 0, hitSequence: 0 }
     ],
     hearts: heartSpots.map(heart => ({ x: heart.x, y: heart.y, collected: false })),
     hazards: hazards.map(hazard => ({ ...hazard })),
@@ -581,7 +576,6 @@ const STATE_SYNC_INTERVAL = 50;
 const HUD_UPDATE_INTERVAL = 150;
 const INPUT_HEARTBEAT_INTERVAL = 100;
 const MAX_BUFFERED_BYTES = 48 * 1024;
-const JUMP_BUFFER_DURATION = 180;
 
 let lastStateBroadcast = 0;
 let lastInputBroadcast = 0;
@@ -589,23 +583,18 @@ let lastHudUpdate = 0;
 let lastFrameTime = 0;
 let lastInputSignature = "";
 let jumpWasPressed = [false, false];
-let jumpBufferUntil = [0, 0];
 
 let previousNetworkState = null;
 let networkStateReceivedAt = 0;
 let networkInterpolationDuration = STATE_SYNC_INTERVAL;
 
 /*
- * These are temporary optimistic predictions on Player 2's device.
- * They are cleared when Player 1 confirms the corresponding event.
+ * Player 2 can predict heart collection and reaching the goal.
+ * Enemy collisions, deaths, respawns, and shared lives are
+ * exclusively controlled by Player 1.
  */
 const pendingGuestHearts = new Set();
 let pendingGuestGoal = false;
-let pendingGuestHitUntil = 0;
-
-function queueJumpBuffer(playerIndex, time = performance.now()) {
-  jumpBufferUntil[playerIndex] = time + JUMP_BUFFER_DURATION;
-}
 
 function getInputSignature(input = shared.localInput) {
   return `${input.left ? 1 : 0}${input.right ? 1 : 0}${input.jump ? 1 : 0}`;
@@ -646,37 +635,37 @@ function sendPlayerInput(force = false) {
 }
 
 /*
- * Player 1 is authoritative for Player 2's position.
- * Horizontal corrections remain smooth, but landing and jump transitions
- * are corrected immediately so the two clients agree on vertical movement.
+ * Reconcile Player 2 with Player 1's authoritative state.
+ *
+ * hitSequence is incremented by Player 1 whenever a confirmed
+ * enemy collision happens. This gives Player 2 an unambiguous
+ * signal that a real hit and respawn occurred.
  */
 function reconcileGuestPlayer(authoritativePlayer) {
   const localPlayer = shared.gameState.players[1];
-  const now = performance.now();
+
+  const localHitSequence = localPlayer.hitSequence || 0;
+  const authoritativeHitSequence = authoritativePlayer.hitSequence || 0;
 
   /*
-   * If Player 2 predicted a hit, preserve the local respawn briefly
-   * while the host processes the same collision.
+   * A newer hit sequence means Player 1 confirmed a hit.
+   * Apply the complete authoritative respawn immediately.
    */
-  if (pendingGuestHitUntil > now) {
-    const hostHasRespawned =
-      Math.abs(authoritativePlayer.x - localPlayer.spawnX) < 12 &&
-      Math.abs(authoritativePlayer.y - localPlayer.spawnY) < 20 &&
-      authoritativePlayer.invulnerableUntil > 0;
-
-    if (hostHasRespawned) {
-      pendingGuestHitUntil = 0;
-    } else {
-      return;
-    }
-  } else {
-    pendingGuestHitUntil = 0;
+  if (authoritativeHitSequence > localHitSequence) {
+    Object.assign(localPlayer, authoritativePlayer);
+    pendingGuestGoal = false;
+    jumpWasPressed[1] = shared.localInput.jump;
+    return;
   }
 
   const differenceX = authoritativePlayer.x - localPlayer.x;
   const differenceY = authoritativePlayer.y - localPlayer.y;
   const distance = Math.hypot(differenceX, differenceY);
 
+  /*
+   * Large differences can indicate a falling reset or another
+   * authoritative position correction.
+   */
   if (distance > 110) {
     const localReachedGoal = localPlayer.reachedGoal;
     Object.assign(localPlayer, authoritativePlayer);
@@ -685,30 +674,16 @@ function reconcileGuestPlayer(authoritativePlayer) {
       localPlayer.reachedGoal = localReachedGoal;
     }
 
+    jumpWasPressed[1] = shared.localInput.jump;
     return;
   }
 
-  // Smooth horizontal corrections.
   localPlayer.x += differenceX * 0.18;
-
-  const landingStateChanged = localPlayer.onGround !== authoritativePlayer.onGround;
-  const hostConfirmedLanding = authoritativePlayer.onGround;
-  const hostConfirmedJump = authoritativePlayer.vy < -100 && localPlayer.vy >= 0;
-
-  if (landingStateChanged || hostConfirmedLanding || hostConfirmedJump) {
-    /*
-     * Never interpolate through a platform or leave Player 2 below
-     * a platform after Player 1 has confirmed a landing.
-     */
-    localPlayer.y = authoritativePlayer.y;
-    localPlayer.vy = authoritativePlayer.vy;
-    localPlayer.onGround = authoritativePlayer.onGround;
-  } else {
-    // Smooth corrections while both clients agree that the player is airborne.
-    localPlayer.y += differenceY * 0.18;
-    localPlayer.vy += (authoritativePlayer.vy - localPlayer.vy) * 0.2;
-    localPlayer.onGround = false;
-  }
+  localPlayer.y += differenceY * 0.18;
+  localPlayer.vy += (authoritativePlayer.vy - localPlayer.vy) * 0.2;
+  localPlayer.onGround = authoritativePlayer.onGround;
+  localPlayer.hitSequence = authoritativeHitSequence;
+  localPlayer.invulnerableUntil = authoritativePlayer.invulnerableUntil;
 
   if (authoritativePlayer.reachedGoal) {
     localPlayer.reachedGoal = true;
@@ -716,8 +691,6 @@ function reconcileGuestPlayer(authoritativePlayer) {
   } else if (!pendingGuestGoal) {
     localPlayer.reachedGoal = false;
   }
-
-  localPlayer.invulnerableUntil = authoritativePlayer.invulnerableUntil;
 }
 
 function applyGuestPredictions(authoritativeState) {
@@ -725,6 +698,9 @@ function applyGuestPredictions(authoritativeState) {
     if (authoritativeState.hearts[heartIndex]?.collected) {
       pendingGuestHearts.delete(heartIndex);
     } else {
+      /*
+       * Keep locally collected hearts hidden until the host confirms.
+       */
       shared.gameState.hearts[heartIndex].collected = true;
     }
   }
@@ -741,22 +717,11 @@ function handleNetworkMessage(rawMessage) {
     const message = JSON.parse(rawMessage);
 
     if (isHost && message.type === "player-input") {
-      const previousJump = shared.remoteInput.jump;
-
       shared.remoteInput = {
         left: Boolean(message.input.left),
         right: Boolean(message.input.right),
         jump: Boolean(message.input.jump)
       };
-
-      /*
-       * Capture a short remote jump press immediately when it arrives.
-       * This prevents a quick tap from being lost between host frames.
-       */
-      if (shared.remoteInput.jump && !previousJump) {
-        queueJumpBuffer(1);
-      }
-
       return;
     }
 
@@ -805,10 +770,8 @@ function handleNetworkMessage(rawMessage) {
       previousNetworkState = null;
       networkStateReceivedAt = 0;
       jumpWasPressed = [false, false];
-      jumpBufferUntil = [0, 0];
       pendingGuestHearts.clear();
       pendingGuestGoal = false;
-      pendingGuestHitUntil = 0;
       updateCamera(true);
       updateGameHud();
       $("victoryOverlay").style.display = "none";
@@ -892,39 +855,22 @@ function updateGameHud() {
 /* ============================================================
    6. SHARED GAME RULES & PHYSICS
 ============================================================ */
-function movePlayer(player, controls, playerIndex, delta, time = performance.now()) {
+function movePlayer(player, controls, playerIndex, delta) {
   const speed = 245;
   const gravity = 1450;
   const jumpVelocity = -535;
   const dt = Math.min(delta, 0.035);
   const previousBottom = player.y + 34;
 
-  /*
-   * Detect a new jump press and buffer it.
-   * The buffer is also queued directly by input events, so quick taps
-   * cannot disappear between animation frames.
-   */
-  const jumpPressed = controls.jump && !jumpWasPressed[playerIndex];
-
-  if (jumpPressed) {
-    queueJumpBuffer(playerIndex, time);
-  }
-
-  jumpWasPressed[playerIndex] = controls.jump;
-
   player.x += ((controls.right ? 1 : 0) - (controls.left ? 1 : 0)) * speed * dt;
   player.x = Math.max(0, Math.min(WORLD.width - 30, player.x));
 
-  /*
-   * Consume the buffered jump only when grounded.
-   * A held jump cannot repeatedly trigger because the buffer is cleared.
-   */
-  if (player.onGround && time <= jumpBufferUntil[playerIndex]) {
+  if (controls.jump && !jumpWasPressed[playerIndex] && player.onGround) {
     player.vy = jumpVelocity;
     player.onGround = false;
-    jumpBufferUntil[playerIndex] = 0;
   }
 
+  jumpWasPressed[playerIndex] = controls.jump;
   player.vy += gravity * dt;
   player.y += player.vy * dt;
   player.onGround = false;
@@ -940,10 +886,7 @@ function movePlayer(player, controls, playerIndex, delta, time = performance.now
     }
   }
 
-  if (player.y > WORLD.height + 30) {
-    resetPlayerPosition(player);
-    jumpBufferUntil[playerIndex] = 0;
-  }
+  if (player.y > WORLD.height + 30) resetPlayerPosition(player);
 }
 
 function resetPlayerPosition(player) {
@@ -1008,12 +951,20 @@ function isPlayerAtGoal(player, state) {
     player.y + 34 > goal.y;
 }
 
+/*
+ * Only Player 1 calls loseLife().
+ * The hit sequence is incremented for every confirmed hit,
+ * allowing Player 2 to detect and apply the same respawn.
+ */
 function loseLife(player, time) {
   if (time < player.invulnerableUntil) return false;
 
   const state = shared.gameState;
   state.lives = Math.max(0, state.lives - 1);
+
+  player.hitSequence = (player.hitSequence || 0) + 1;
   player.invulnerableUntil = time + 1200;
+
   resetPlayerPosition(player);
 
   if (state.lives <= 0) {
@@ -1030,26 +981,23 @@ function playerTouchesHazard(player, hazard) {
   return Math.hypot(dx, dy) < hazard.radius + 13;
 }
 
+/*
+ * Host-authoritative interactions:
+ * - Both players collect hearts.
+ * - Both players are checked against the same authoritative hazards.
+ * - Only Player 1 processes enemy collisions and shared lives.
+ * - Both players can reach the finish line.
+ */
 function updatePlayerInteractions(state, player, playerIndex, time) {
   collectPlayerHearts(state, player, playerIndex);
 
-  for (const hazard of state.hazards) {
-    if (!playerTouchesHazard(player, hazard)) continue;
+  if (isHost) {
+    for (const hazard of state.hazards) {
+      if (!playerTouchesHazard(player, hazard)) continue;
 
-    if (isHost) {
       if (loseLife(player, time)) {
-        jumpBufferUntil[playerIndex] = 0;
+        break;
       }
-    } else if (playerIndex === 1 && time >= player.invulnerableUntil) {
-      /*
-       * Predict the local hit immediately.
-       * Do not deduct shared lives here; Player 1 does that.
-       */
-      player.invulnerableUntil = time + 1200;
-      resetPlayerPosition(player);
-      pendingGuestHitUntil = time + 850;
-      jumpBufferUntil[1] = 0;
-      jumpWasPressed[1] = shared.localInput.jump;
     }
   }
 
@@ -1066,14 +1014,16 @@ function updatePlayerInteractions(state, player, playerIndex, time) {
  * Player 2's local simulation includes:
  * - Platform collision
  * - Falling/reset
- * - Buffered jump input
  * - Heart pickup
- * - Enemy collision and local respawn prediction
  * - Finish-line detection
  *
- * Shared lives and the official win/loss state remain host-owned.
+ * Enemy collision, respawning, and shared lives are not predicted
+ * locally. Player 1 is the sole authority for those events.
+ *
+ * Hazards are also not advanced locally. Their positions come
+ * from Player 1's synchronized game state.
  */
-function updateGuestPrediction(delta, time) {
+function updateGuestPrediction(delta) {
   if (
     isHost ||
     !shared.connected ||
@@ -1085,11 +1035,11 @@ function updateGuestPrediction(delta, time) {
   const state = shared.gameState;
   const player = state.players[1];
 
-  movePlayer(player, shared.localInput, 1, delta, time);
-  advanceHazards(state, delta);
-  updatePlayerInteractions(state, player, 1, time);
+  movePlayer(player, shared.localInput, 1, delta);
 
-  if (state.hearts.every(heart => heart.collected) && isPlayerAtGoal(player, state)) {
+  collectPlayerHearts(state, player, 1);
+
+  if (isPlayerAtGoal(player, state)) {
     player.reachedGoal = true;
     pendingGuestGoal = true;
   }
@@ -1097,7 +1047,7 @@ function updateGuestPrediction(delta, time) {
 
 /*
  * Player 1 owns the authoritative simulation for both players.
- * Both characters use the same physics and interaction functions.
+ * Both characters use the same physics, hazards, and interactions.
  */
 function updateHostGame(delta, time) {
   if (!shared.connected || !isHost || !shared.gameState || shared.gameState.won || shared.gameState.lost) return;
@@ -1112,18 +1062,24 @@ function updateHostGame(delta, time) {
     return;
   }
 
-  movePlayer(state.players[0], shared.localInput, 0, delta, time);
+  movePlayer(state.players[0], shared.localInput, 0, delta);
 
   const secondInput = SOLO_MODE
     ? getCompanionInput(state.players[1], state.players[0])
     : shared.remoteInput;
 
-  movePlayer(state.players[1], secondInput, 1, delta, time);
+  movePlayer(state.players[1], secondInput, 1, delta);
 
   advanceHazards(state, delta);
 
-  updatePlayerInteractions(state, state.players[0], 0, time);
-  updatePlayerInteractions(state, state.players[1], 1, time);
+  /*
+   * Use synchronized game elapsed time rather than performance.now().
+   * performance.now() has a different origin on each device.
+   */
+  const gameTime = state.elapsed * 1000;
+
+  updatePlayerInteractions(state, state.players[0], 0, gameTime);
+  updatePlayerInteractions(state, state.players[1], 1, gameTime);
 
   if (state.players.every(player => player.reachedGoal)) {
     state.won = true;
@@ -1535,7 +1491,11 @@ function drawTreehouse(unlocked) {
   ctx.restore();
 }
 
-function drawPlayer(player, index) {
+/*
+ * gameTime is based on the host's synchronized elapsed game time.
+ * Both devices therefore evaluate invulnerability consistently.
+ */
+function drawPlayer(player, index, gameTime) {
   const color = index === 0 ? "#ff8fb8" : "#8ed9e8";
 
   ctx.save();
@@ -1545,7 +1505,11 @@ function drawPlayer(player, index) {
   ctx.ellipse(player.x + 15, player.y + 35, 15, 4, 0, 0, Math.PI * 2);
   ctx.fill();
 
-  if (player.invulnerableUntil && performance.now() < player.invulnerableUntil && Math.floor(performance.now() / 90) % 2 === 0) {
+  if (
+    player.invulnerableUntil &&
+    gameTime < player.invulnerableUntil &&
+    Math.floor(gameTime / 90) % 2 === 0
+  ) {
     ctx.globalAlpha = 0.35;
   }
 
@@ -1605,7 +1569,9 @@ function drawGame(time) {
 
   state.hearts.forEach(heart => drawHeart(heart, time));
   renderState.hazards.forEach(hazard => drawHazard(hazard, time));
-  renderState.players.forEach(drawPlayer);
+
+  const gameTime = state.elapsed * 1000;
+  renderState.players.forEach((player, index) => drawPlayer(player, index, gameTime));
 
   if (!heartsCollected) {
     ctx.fillStyle = "#fff0d5";
@@ -1661,10 +1627,8 @@ function restartAdventure() {
   previousNetworkState = null;
   networkStateReceivedAt = 0;
   jumpWasPressed = [false, false];
-  jumpBufferUntil = [0, 0];
   pendingGuestHearts.clear();
   pendingGuestGoal = false;
-  pendingGuestHitUntil = 0;
 
   camera.x = 0;
   camera.y = 0;
@@ -1695,14 +1659,6 @@ $("tryAgainBtn").addEventListener("click", () => {
 ============================================================ */
 function setInput(name, value) {
   if (shared.localInput[name] === value) return;
-
-  /*
-   * Queue jump at the actual input event, not only during the next
-   * animation frame. This captures very quick mobile taps reliably.
-   */
-  if (name === "jump" && value) {
-    queueJumpBuffer(isHost ? 0 : 1);
-  }
 
   shared.localInput[name] = value;
 
@@ -1782,7 +1738,7 @@ function gameLoop(time) {
   if (isHost) {
     updateHostGame(delta, time);
   } else {
-    updateGuestPrediction(delta, time);
+    updateGuestPrediction(delta);
 
     if (
       shared.connected &&
