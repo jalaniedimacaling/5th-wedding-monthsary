@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <meta name="theme-color" content="#20172b">
-<title>Five Years, One Heart 💗</title>
+<title>Happy 5th Wedding Monthsary 💗</title>
 <style>
 :root{--pink:#ff9fc5;--bg:#20172b;--panel:#302341;--muted:#e3d4e5;--gold:#f7d58a}
 *{box-sizing:border-box}
@@ -46,8 +46,8 @@ footer{text-align:center;font-size:12px;color:var(--muted);margin-top:25px}
 <body>
 <main>
 <header>
-  <h1>Five Years, One Heart 💗</h1>
-  <p>Five years of love. A lifetime of adventures. Always together.</p>
+  <h1>Our Journey Together 💗</h1>
+  <p>Every step, every challenge, every moment — I'm happiest when I'm with you.</p>
 </header>
 
 <!-- CONNECTION SCREEN: remains on this page so WebRTC stays alive. -->
@@ -130,7 +130,7 @@ footer{text-align:center;font-size:12px;color:var(--muted);margin-top:25px}
 <div id="victoryOverlay" class="victory-overlay" role="dialog" aria-modal="true" aria-labelledby="victoryTitle">
   <div class="victory-card">
     <div class="big-heart">💗</div>
-    <h2 id="victoryTitle">Five Years, One Heart</h2>
+    <h2 id="victoryTitle">I love you, my Hon</h2>
     <p>We collected every little piece of our journey and made it home together.</p>
     <p><strong>Happy 5th Wedding Monthsary!</strong><br>Here's to all the adventures still waiting for us. I would choose you, every single time. 💞</p>
     <button id="playAgainBtn">Play Again Together</button>
@@ -182,7 +182,7 @@ function initializePlayerView() {
   $("player2Connection").classList.toggle("hidden", isHost);
   $("lobbyTitle").textContent = isHost ? "Create Your Adventure 💗" : "Join Your Partner 💙";
   $("lobbyDescription").textContent = isHost
-    ? "Create an invitation and start your 5th monthsary adventure together."
+    ? "Create an invitation and start our adventure together."
     : "Your partner is waiting. Join the adventure and collect five hearts together.";
   $("playerLabel").textContent = SOLO_MODE ? "Solo Adventure 💗" : (isHost ? "You are Player 1 💗" : "You are Player 2 💙");
   $("restartBtn").disabled = !isHost;
@@ -195,7 +195,7 @@ function initializePlayerView() {
     $("enterGameBtn").disabled = false;
     setConnectionStatus("Solo mode ready. Same level, same hazards, same five shared lives.");
   }
-  document.title = isHost ? "Five Years, One Heart — Player 1" : "Five Years, One Heart — Player 2";
+  document.title = isHost ? "Happy 5th Wedding Monthsary — Player 1" : "Happy 5th Wedding Monthsary — Player 2";
 }
 
 initializePlayerView();
@@ -488,7 +488,7 @@ function updateGameHud() {
   if (shared.gameState.lost) {
     $("message").textContent = "Take a breath and try your journey again. 💗";
   } else if (shared.gameState.won) {
-    $("message").textContent = "You made it home together. Happy 5th monthsary! 💗";
+    $("message").textContent = "You made it home together. Happy 5th wedding monthsary! 💗";
   } else if (unlocked) {
     $("message").textContent = "All five hearts collected! The heart cottage is open. Both of you, head home! 🏡💗";
   } else {
