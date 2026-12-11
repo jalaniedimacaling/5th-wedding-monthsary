@@ -291,6 +291,8 @@ function updateConnectionState(isConnected, message) {
   if (isConnected) {
     shared.gameState = createInitialGameState();
     shared.remoteInput = { left: false, right: false, jump: false };
+    lastInputSignature = "";
+    lastInputBroadcast = 0;
     updateGameHud();
   }
 }
@@ -313,6 +315,8 @@ function closeConnection(clearFields = true) {
   shared.connected = false;
   shared.localInput = { left: false, right: false, jump: false };
   shared.remoteInput = { left: false, right: false, jump: false };
+  lastInputSignature = "";
+  lastInputBroadcast = 0;
   $("enterGameBtn").disabled = true;
 
   if (clearFields) {
@@ -348,7 +352,6 @@ function createPeer() {
 function setupDataChannel(channel) {
   shared.channel = channel;
 
-  // Keep messages ordered, but avoid building a large queue on slow connections.
   channel.bufferedAmountLowThreshold = 16 * 1024;
 
   channel.onopen = () => {
@@ -576,17 +579,9 @@ shared.gameState = createInitialGameState();
    4. MULTIPLAYER PERFORMANCE SETTINGS
 ============================================================ */
 
-// Host sends authoritative game snapshots 20 times per second.
-// Rendering still runs independently through requestAnimationFrame.
 const STATE_SYNC_INTERVAL = 50;
-
-// Player 2 sends controls at a maximum of 20 times per second.
-const INPUT_SYNC_INTERVAL = 50;
-
-// Keep HUD updates separate from incoming network messages.
 const HUD_UPDATE_INTERVAL = 250;
-
-// Avoid building a large queue if a connection becomes slow.
+const INPUT_HEARTBEAT_INTERVAL = 250;
 const MAX_BUFFERED_BYTES = 48 * 1024;
 
 let lastStateBroadcast = 0;
@@ -596,24 +591,20 @@ let lastFrameTime = 0;
 let lastInputSignature = "";
 let jumpWasPressed = [false, false];
 
-// Guest-side interpolation data.
 let previousNetworkState = null;
 let networkStateReceivedAt = 0;
 let networkInterpolationDuration = STATE_SYNC_INTERVAL;
+
+function getInputSignature(input = shared.localInput) {
+  return `${input.left ? 1 : 0}${input.right ? 1 : 0}${input.jump ? 1 : 0}`;
+}
 
 function sendMessage(message) {
   const channel = shared.channel;
 
   if (!channel || channel.readyState !== "open") return false;
 
-  // Drop outdated game snapshots if the channel is congested.
-  // The next snapshot contains the latest complete game state.
-  if (message.type === "game-state" && channel.bufferedAmount > MAX_BUFFERED_BYTES) {
-    return false;
-  }
-
-  // Input messages are small, but should not add to a large backlog either.
-  if (message.type === "player-input" && channel.bufferedAmount > MAX_BUFFERED_BYTES) {
+  if (channel.bufferedAmount > MAX_BUFFERED_BYTES) {
     return false;
   }
 
@@ -624,6 +615,32 @@ function sendMessage(message) {
     console.warn("Unable to send multiplayer update:", error);
     return false;
   }
+}
+
+/*
+ * Player 2 sends changed controls immediately.
+ * This avoids waiting for the next game-loop polling interval.
+ */
+function sendPlayerInput(force = false) {
+  if (isHost || !shared.connected) return false;
+
+  const signature = getInputSignature();
+
+  if (!force && signature === lastInputSignature) {
+    return false;
+  }
+
+  const sent = sendMessage({
+    type: "player-input",
+    input: shared.localInput
+  });
+
+  if (sent) {
+    lastInputSignature = signature;
+    lastInputBroadcast = performance.now();
+  }
+
+  return sent;
 }
 
 function handleNetworkMessage(rawMessage) {
@@ -654,7 +671,6 @@ function handleNetworkMessage(rawMessage) {
       shared.gameState = message.state;
       networkStateReceivedAt = receivedAt;
 
-      // Do not update the DOM or overlays for every network packet.
       if (receivedAt - lastHudUpdate >= HUD_UPDATE_INTERVAL) {
         updateGameHud();
         lastHudUpdate = receivedAt;
@@ -683,7 +699,6 @@ function handleNetworkMessage(rawMessage) {
   }
 }
 
-/* Smoothly interpolate Player 2's received snapshots. */
 function getRenderState(time) {
   const current = shared.gameState;
 
@@ -910,10 +925,8 @@ function updateHostGame(delta, time) {
     sendMessage({ type: "game-state", state });
   }
 
-  // The host updates its own HUD locally.
   updateGameHud();
 
-  // Send snapshots at a controlled rate instead of every frame.
   if (time - lastStateBroadcast >= STATE_SYNC_INTERVAL) {
     sendMessage({ type: "game-state", state });
     lastStateBroadcast = time;
@@ -924,8 +937,6 @@ function updateHostGame(delta, time) {
    7. OPTIMIZED WORLD RENDERING
 ============================================================ */
 
-// Draw only decorations near the visible camera area.
-// This avoids drawing hundreds of off-screen objects on every frame.
 function drawBackground(time = 0) {
   const state = shared.gameState;
   const collected = state ? state.hearts.filter(heart => heart.collected).length : 0;
@@ -942,7 +953,6 @@ function drawBackground(time = 0) {
   ctx.fillStyle = gradient;
   ctx.fillRect(camera.x, 0, BASE_WIDTH / camera.zoom, WORLD.height);
 
-  // Atmospheric light bands.
   ctx.save();
   ctx.globalAlpha = 0.12 + glow * 0.08;
 
@@ -959,7 +969,6 @@ function drawBackground(time = 0) {
 
   ctx.restore();
 
-  // Stars.
   for (let i = 0; i < 82; i++) {
     const x = (i * 137 + 29) % WORLD.width;
     if (x < left || x > right) continue;
@@ -976,7 +985,6 @@ function drawBackground(time = 0) {
 
   ctx.globalAlpha = 1;
 
-  // Moons.
   for (let i = 0; i < 2; i++) {
     const moonX = 765 + i * 900;
     if (moonX + 40 < left || moonX - 40 > right) continue;
@@ -994,7 +1002,6 @@ function drawBackground(time = 0) {
     ctx.restore();
   }
 
-  // Clouds.
   for (let i = 0; i < 12; i++) {
     const x = i * 265 - 110 + ((time * (0.012 + (i % 4) * 0.002)) % 270);
     if (x < left - 80 || x > right + 80) continue;
@@ -1013,7 +1020,6 @@ function drawBackground(time = 0) {
 
   ctx.globalAlpha = 1;
 
-  // Distant hills.
   ctx.fillStyle = "#34434a";
   ctx.beginPath();
   ctx.moveTo(left, 365);
@@ -1026,7 +1032,6 @@ function drawBackground(time = 0) {
   ctx.lineTo(left - 100, 500);
   ctx.fill();
 
-  // Trees.
   const firstTree = Math.max(0, Math.floor((left + 110) / 265));
   const lastTree = Math.min(24, Math.ceil((right + 110) / 265));
 
@@ -1041,7 +1046,6 @@ function drawBackground(time = 0) {
     ctx.fill();
   }
 
-  // Fireflies. Removed per-particle shadowBlur to reduce mobile GPU work.
   for (let i = 0; i < 32; i++) {
     const x = (i * 61 + Math.sin(time / 800 + i) * 16 + WORLD.width) % WORLD.width;
     if (x < left || x > right) continue;
@@ -1378,7 +1382,6 @@ function drawGame(time) {
 
   updateCamera();
 
-  // Use interpolated positions on Player 2 without changing game physics.
   const renderState = getRenderState(time);
 
   ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -1480,8 +1483,18 @@ $("tryAgainBtn").addEventListener("click", () => {
 /* ============================================================
    9. INPUT & MULTIPLAYER CONTROL
 ============================================================ */
+
+/*
+ * Update local controls and immediately send changes from Player 2.
+ */
 function setInput(name, value) {
+  if (shared.localInput[name] === value) return;
+
   shared.localInput[name] = value;
+
+  if (!isHost) {
+    sendPlayerInput();
+  }
 }
 
 function bindTouchButton(id, inputName) {
@@ -1489,12 +1502,19 @@ function bindTouchButton(id, inputName) {
 
   button.addEventListener("pointerdown", event => {
     event.preventDefault();
-    button.setPointerCapture(event.pointerId);
+
+    if (button.setPointerCapture) {
+      button.setPointerCapture(event.pointerId);
+    }
+
     setInput(inputName, true);
   });
 
   ["pointerup", "pointercancel", "lostpointercapture"].forEach(eventName => {
-    button.addEventListener(eventName, () => setInput(inputName, false));
+    button.addEventListener(eventName, event => {
+      if (event) event.preventDefault();
+      setInput(inputName, false);
+    });
   });
 }
 
@@ -1527,7 +1547,13 @@ window.addEventListener("keydown", event => handleKey(event, true));
 window.addEventListener("keyup", event => handleKey(event, false));
 
 window.addEventListener("blur", () => {
-  shared.localInput = { left: false, right: false, jump: false };
+  setInput("left", false);
+  setInput("right", false);
+  setInput("jump", false);
+
+  if (!isHost) {
+    sendPlayerInput(true);
+  }
 });
 
 window.addEventListener("resize", resizeGameCanvas);
@@ -1544,24 +1570,13 @@ function gameLoop(time) {
   if (isHost) {
     updateHostGame(delta, time);
   } else if (shared.connected && shared.channel && shared.channel.readyState === "open") {
-    const input = shared.localInput;
-    const signature = `${input.left ? 1 : 0}${input.right ? 1 : 0}${input.jump ? 1 : 0}`;
-    const inputChanged = signature !== lastInputSignature;
-    const heartbeatDue = time - lastInputBroadcast >= 250;
-
-    // Send immediately when controls change, then send a heartbeat periodically.
-    if (
-      (inputChanged && time - lastInputBroadcast >= INPUT_SYNC_INTERVAL) ||
-      heartbeatDue
-    ) {
-      if (sendMessage({ type: "player-input", input })) {
-        lastInputBroadcast = time;
-        lastInputSignature = signature;
-      }
+    // Only send periodic heartbeats as a fallback.
+    // Actual control changes are already sent immediately by setInput().
+    if (time - lastInputBroadcast >= INPUT_HEARTBEAT_INTERVAL) {
+      sendPlayerInput(true);
     }
   }
 
-  // Rendering is independent of network message handling.
   drawGame(time);
   requestAnimationFrame(gameLoop);
 }
