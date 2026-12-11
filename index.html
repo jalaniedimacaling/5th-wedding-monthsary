@@ -292,6 +292,7 @@ function updateConnectionState(isConnected, message) {
     previousNetworkState = null;
     networkStateReceivedAt = 0;
     jumpWasPressed = [false, false];
+    jumpBufferUntil = [0, 0];
     pendingGuestHearts.clear();
     pendingGuestGoal = false;
     pendingGuestHitUntil = 0;
@@ -321,6 +322,8 @@ function closeConnection(clearFields = true) {
   lastInputBroadcast = 0;
   previousNetworkState = null;
   networkStateReceivedAt = 0;
+  jumpWasPressed = [false, false];
+  jumpBufferUntil = [0, 0];
   pendingGuestHearts.clear();
   pendingGuestGoal = false;
   pendingGuestHitUntil = 0;
@@ -578,6 +581,7 @@ const STATE_SYNC_INTERVAL = 50;
 const HUD_UPDATE_INTERVAL = 150;
 const INPUT_HEARTBEAT_INTERVAL = 100;
 const MAX_BUFFERED_BYTES = 48 * 1024;
+const JUMP_BUFFER_DURATION = 180;
 
 let lastStateBroadcast = 0;
 let lastInputBroadcast = 0;
@@ -585,6 +589,7 @@ let lastHudUpdate = 0;
 let lastFrameTime = 0;
 let lastInputSignature = "";
 let jumpWasPressed = [false, false];
+let jumpBufferUntil = [0, 0];
 
 let previousNetworkState = null;
 let networkStateReceivedAt = 0;
@@ -597,6 +602,10 @@ let networkInterpolationDuration = STATE_SYNC_INTERVAL;
 const pendingGuestHearts = new Set();
 let pendingGuestGoal = false;
 let pendingGuestHitUntil = 0;
+
+function queueJumpBuffer(playerIndex, time = performance.now()) {
+  jumpBufferUntil[playerIndex] = time + JUMP_BUFFER_DURATION;
+}
 
 function getInputSignature(input = shared.localInput) {
   return `${input.left ? 1 : 0}${input.right ? 1 : 0}${input.jump ? 1 : 0}`;
@@ -636,6 +645,11 @@ function sendPlayerInput(force = false) {
   return sent;
 }
 
+/*
+ * Player 1 is authoritative for Player 2's position.
+ * Horizontal corrections remain smooth, but landing and jump transitions
+ * are corrected immediately so the two clients agree on vertical movement.
+ */
 function reconcileGuestPlayer(authoritativePlayer) {
   const localPlayer = shared.gameState.players[1];
   const now = performance.now();
@@ -671,14 +685,30 @@ function reconcileGuestPlayer(authoritativePlayer) {
       localPlayer.reachedGoal = localReachedGoal;
     }
 
-    jumpWasPressed[1] = shared.localInput.jump;
     return;
   }
 
+  // Smooth horizontal corrections.
   localPlayer.x += differenceX * 0.18;
-  localPlayer.y += differenceY * 0.18;
-  localPlayer.vy += (authoritativePlayer.vy - localPlayer.vy) * 0.2;
-  localPlayer.onGround = authoritativePlayer.onGround;
+
+  const landingStateChanged = localPlayer.onGround !== authoritativePlayer.onGround;
+  const hostConfirmedLanding = authoritativePlayer.onGround;
+  const hostConfirmedJump = authoritativePlayer.vy < -100 && localPlayer.vy >= 0;
+
+  if (landingStateChanged || hostConfirmedLanding || hostConfirmedJump) {
+    /*
+     * Never interpolate through a platform or leave Player 2 below
+     * a platform after Player 1 has confirmed a landing.
+     */
+    localPlayer.y = authoritativePlayer.y;
+    localPlayer.vy = authoritativePlayer.vy;
+    localPlayer.onGround = authoritativePlayer.onGround;
+  } else {
+    // Smooth corrections while both clients agree that the player is airborne.
+    localPlayer.y += differenceY * 0.18;
+    localPlayer.vy += (authoritativePlayer.vy - localPlayer.vy) * 0.2;
+    localPlayer.onGround = false;
+  }
 
   if (authoritativePlayer.reachedGoal) {
     localPlayer.reachedGoal = true;
@@ -695,10 +725,6 @@ function applyGuestPredictions(authoritativeState) {
     if (authoritativeState.hearts[heartIndex]?.collected) {
       pendingGuestHearts.delete(heartIndex);
     } else {
-      /*
-       * Keep locally collected hearts hidden until the host confirms.
-       * The host should confirm once it simulates the same Player 2 input.
-       */
       shared.gameState.hearts[heartIndex].collected = true;
     }
   }
@@ -715,11 +741,22 @@ function handleNetworkMessage(rawMessage) {
     const message = JSON.parse(rawMessage);
 
     if (isHost && message.type === "player-input") {
+      const previousJump = shared.remoteInput.jump;
+
       shared.remoteInput = {
         left: Boolean(message.input.left),
         right: Boolean(message.input.right),
         jump: Boolean(message.input.jump)
       };
+
+      /*
+       * Capture a short remote jump press immediately when it arrives.
+       * This prevents a quick tap from being lost between host frames.
+       */
+      if (shared.remoteInput.jump && !previousJump) {
+        queueJumpBuffer(1);
+      }
+
       return;
     }
 
@@ -768,6 +805,7 @@ function handleNetworkMessage(rawMessage) {
       previousNetworkState = null;
       networkStateReceivedAt = 0;
       jumpWasPressed = [false, false];
+      jumpBufferUntil = [0, 0];
       pendingGuestHearts.clear();
       pendingGuestGoal = false;
       pendingGuestHitUntil = 0;
@@ -854,22 +892,39 @@ function updateGameHud() {
 /* ============================================================
    6. SHARED GAME RULES & PHYSICS
 ============================================================ */
-function movePlayer(player, controls, playerIndex, delta) {
+function movePlayer(player, controls, playerIndex, delta, time = performance.now()) {
   const speed = 245;
   const gravity = 1450;
   const jumpVelocity = -535;
   const dt = Math.min(delta, 0.035);
   const previousBottom = player.y + 34;
 
-  player.x += ((controls.right ? 1 : 0) - (controls.left ? 1 : 0)) * speed * dt;
-  player.x = Math.max(0, Math.min(WORLD.width - 30, player.x));
+  /*
+   * Detect a new jump press and buffer it.
+   * The buffer is also queued directly by input events, so quick taps
+   * cannot disappear between animation frames.
+   */
+  const jumpPressed = controls.jump && !jumpWasPressed[playerIndex];
 
-  if (controls.jump && !jumpWasPressed[playerIndex] && player.onGround) {
-    player.vy = jumpVelocity;
-    player.onGround = false;
+  if (jumpPressed) {
+    queueJumpBuffer(playerIndex, time);
   }
 
   jumpWasPressed[playerIndex] = controls.jump;
+
+  player.x += ((controls.right ? 1 : 0) - (controls.left ? 1 : 0)) * speed * dt;
+  player.x = Math.max(0, Math.min(WORLD.width - 30, player.x));
+
+  /*
+   * Consume the buffered jump only when grounded.
+   * A held jump cannot repeatedly trigger because the buffer is cleared.
+   */
+  if (player.onGround && time <= jumpBufferUntil[playerIndex]) {
+    player.vy = jumpVelocity;
+    player.onGround = false;
+    jumpBufferUntil[playerIndex] = 0;
+  }
+
   player.vy += gravity * dt;
   player.y += player.vy * dt;
   player.onGround = false;
@@ -885,7 +940,10 @@ function movePlayer(player, controls, playerIndex, delta) {
     }
   }
 
-  if (player.y > WORLD.height + 30) resetPlayerPosition(player);
+  if (player.y > WORLD.height + 30) {
+    resetPlayerPosition(player);
+    jumpBufferUntil[playerIndex] = 0;
+  }
 }
 
 function resetPlayerPosition(player) {
@@ -979,7 +1037,9 @@ function updatePlayerInteractions(state, player, playerIndex, time) {
     if (!playerTouchesHazard(player, hazard)) continue;
 
     if (isHost) {
-      loseLife(player, time);
+      if (loseLife(player, time)) {
+        jumpBufferUntil[playerIndex] = 0;
+      }
     } else if (playerIndex === 1 && time >= player.invulnerableUntil) {
       /*
        * Predict the local hit immediately.
@@ -988,6 +1048,7 @@ function updatePlayerInteractions(state, player, playerIndex, time) {
       player.invulnerableUntil = time + 1200;
       resetPlayerPosition(player);
       pendingGuestHitUntil = time + 850;
+      jumpBufferUntil[1] = 0;
       jumpWasPressed[1] = shared.localInput.jump;
     }
   }
@@ -1005,6 +1066,7 @@ function updatePlayerInteractions(state, player, playerIndex, time) {
  * Player 2's local simulation includes:
  * - Platform collision
  * - Falling/reset
+ * - Buffered jump input
  * - Heart pickup
  * - Enemy collision and local respawn prediction
  * - Finish-line detection
@@ -1023,7 +1085,7 @@ function updateGuestPrediction(delta, time) {
   const state = shared.gameState;
   const player = state.players[1];
 
-  movePlayer(player, shared.localInput, 1, delta);
+  movePlayer(player, shared.localInput, 1, delta, time);
   advanceHazards(state, delta);
   updatePlayerInteractions(state, player, 1, time);
 
@@ -1050,13 +1112,13 @@ function updateHostGame(delta, time) {
     return;
   }
 
-  movePlayer(state.players[0], shared.localInput, 0, delta);
+  movePlayer(state.players[0], shared.localInput, 0, delta, time);
 
   const secondInput = SOLO_MODE
     ? getCompanionInput(state.players[1], state.players[0])
     : shared.remoteInput;
 
-  movePlayer(state.players[1], secondInput, 1, delta);
+  movePlayer(state.players[1], secondInput, 1, delta, time);
 
   advanceHazards(state, delta);
 
@@ -1599,6 +1661,7 @@ function restartAdventure() {
   previousNetworkState = null;
   networkStateReceivedAt = 0;
   jumpWasPressed = [false, false];
+  jumpBufferUntil = [0, 0];
   pendingGuestHearts.clear();
   pendingGuestGoal = false;
   pendingGuestHitUntil = 0;
@@ -1632,6 +1695,14 @@ $("tryAgainBtn").addEventListener("click", () => {
 ============================================================ */
 function setInput(name, value) {
   if (shared.localInput[name] === value) return;
+
+  /*
+   * Queue jump at the actual input event, not only during the next
+   * animation frame. This captures very quick mobile taps reliably.
+   */
+  if (name === "jump" && value) {
+    queueJumpBuffer(isHost ? 0 : 1);
+  }
 
   shared.localInput[name] = value;
 
