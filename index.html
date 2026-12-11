@@ -47,7 +47,6 @@ footer{text-align:center;font-size:12px;color:var(--muted);margin-top:25px;paddi
 .victory-card p{font-size:16px}.victory-card button{margin-top:12px;min-width:150px}
 @keyframes pop{from{opacity:0;transform:scale(.85)}to{opacity:1;transform:scale(1)}}
 @keyframes beat{0%,100%{transform:scale(1)}50%{transform:scale(1.15)}}
-
 @media(max-width:700px){
   main{width:100%;padding:10px 8px 20px}
   header{margin-bottom:10px}
@@ -87,9 +86,7 @@ footer{text-align:center;font-size:12px;color:var(--muted);margin-top:25px;paddi
   .game-actions button{padding:8px;font-size:11px}
   footer{display:block;margin-top:5px;font-size:10px}
 }
-@media(max-width:520px) and (orientation:portrait){
-  .game-actions{flex-direction:column}
-}
+@media(max-width:520px) and (orientation:portrait){.game-actions{flex-direction:column}}
 </style>
 </head>
 <body>
@@ -169,7 +166,6 @@ footer{text-align:center;font-size:12px;color:var(--muted);margin-top:25px;paddi
     </div>
   </div>
 </section>
-
 <footer>Made with love for our 5th wedding monthsary. 💕</footer>
 </main>
 
@@ -293,6 +289,12 @@ function updateConnectionState(isConnected, message) {
     shared.remoteInput = { left: false, right: false, jump: false };
     lastInputSignature = "";
     lastInputBroadcast = 0;
+    previousNetworkState = null;
+    networkStateReceivedAt = 0;
+    jumpWasPressed = [false, false];
+    pendingGuestHearts.clear();
+    pendingGuestGoal = false;
+    pendingGuestHitUntil = 0;
     updateGameHud();
   }
 }
@@ -317,6 +319,11 @@ function closeConnection(clearFields = true) {
   shared.remoteInput = { left: false, right: false, jump: false };
   lastInputSignature = "";
   lastInputBroadcast = 0;
+  previousNetworkState = null;
+  networkStateReceivedAt = 0;
+  pendingGuestHearts.clear();
+  pendingGuestGoal = false;
+  pendingGuestHitUntil = 0;
   $("enterGameBtn").disabled = true;
 
   if (clearFields) {
@@ -351,7 +358,6 @@ function createPeer() {
 
 function setupDataChannel(channel) {
   shared.channel = channel;
-
   channel.bufferedAmountLowThreshold = 16 * 1024;
 
   channel.onopen = () => {
@@ -475,10 +481,7 @@ $("disconnectBtn").addEventListener("click", () => {
    3. GAME WORLD & CAMERA
 ============================================================ */
 const canvas = $("game");
-const ctx = canvas.getContext("2d", {
-  alpha: false,
-  desynchronized: true
-});
+const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
 
 const WORLD = { width: 1800, height: 500, groundY: 458 };
 
@@ -510,14 +513,7 @@ const hazards = [
 
 const goal = { x: 1715, y: 225, width: 48, height: 70 };
 
-const camera = {
-  x: 0,
-  y: 0,
-  zoom: 1,
-  targetX: 0,
-  targetY: 0
-};
-
+const camera = { x: 0, y: 0, zoom: 1, targetX: 0, targetY: 0 };
 const BASE_WIDTH = 900;
 const BASE_HEIGHT = 500;
 
@@ -534,17 +530,17 @@ function updateCamera(snap = false) {
   const visibleWidth = BASE_WIDTH / camera.zoom;
   const visibleHeight = BASE_HEIGHT / camera.zoom;
   const players = state.players;
+  const localPlayerIndex = isHost ? 0 : 1;
 
   let focusX;
 
   if (!SOLO_MODE && Math.abs(players[0].x - players[1].x) < visibleWidth * 0.58) {
     focusX = (players[0].x + players[1].x) / 2 + 15;
   } else {
-    const localPlayerIndex = isHost ? 0 : 1;
     focusX = players[localPlayerIndex].x + 15;
   }
 
-  const focusY = players[isHost ? 0 : 1].y + 17;
+  const focusY = players[localPlayerIndex].y + 17;
 
   camera.targetX = Math.max(0, Math.min(WORLD.width - visibleWidth, focusX - visibleWidth * 0.5));
   camera.targetY = Math.max(0, Math.min(WORLD.height - visibleHeight, focusY - visibleHeight * 0.57));
@@ -576,12 +572,11 @@ function createInitialGameState() {
 shared.gameState = createInitialGameState();
 
 /* ============================================================
-   4. MULTIPLAYER PERFORMANCE SETTINGS
+   4. MULTIPLAYER & PREDICTION STATE
 ============================================================ */
-
 const STATE_SYNC_INTERVAL = 50;
-const HUD_UPDATE_INTERVAL = 250;
-const INPUT_HEARTBEAT_INTERVAL = 250;
+const HUD_UPDATE_INTERVAL = 150;
+const INPUT_HEARTBEAT_INTERVAL = 100;
 const MAX_BUFFERED_BYTES = 48 * 1024;
 
 let lastStateBroadcast = 0;
@@ -595,6 +590,14 @@ let previousNetworkState = null;
 let networkStateReceivedAt = 0;
 let networkInterpolationDuration = STATE_SYNC_INTERVAL;
 
+/*
+ * These are temporary optimistic predictions on Player 2's device.
+ * They are cleared when Player 1 confirms the corresponding event.
+ */
+const pendingGuestHearts = new Set();
+let pendingGuestGoal = false;
+let pendingGuestHitUntil = 0;
+
 function getInputSignature(input = shared.localInput) {
   return `${input.left ? 1 : 0}${input.right ? 1 : 0}${input.jump ? 1 : 0}`;
 }
@@ -603,10 +606,7 @@ function sendMessage(message) {
   const channel = shared.channel;
 
   if (!channel || channel.readyState !== "open") return false;
-
-  if (channel.bufferedAmount > MAX_BUFFERED_BYTES) {
-    return false;
-  }
+  if (channel.bufferedAmount > MAX_BUFFERED_BYTES) return false;
 
   try {
     channel.send(JSON.stringify(message));
@@ -617,22 +617,15 @@ function sendMessage(message) {
   }
 }
 
-/*
- * Player 2 sends changed controls immediately.
- * This avoids waiting for the next game-loop polling interval.
- */
 function sendPlayerInput(force = false) {
   if (isHost || !shared.connected) return false;
 
   const signature = getInputSignature();
-
-  if (!force && signature === lastInputSignature) {
-    return false;
-  }
+  if (!force && signature === lastInputSignature) return false;
 
   const sent = sendMessage({
     type: "player-input",
-    input: shared.localInput
+    input: { ...shared.localInput }
   });
 
   if (sent) {
@@ -641,6 +634,80 @@ function sendPlayerInput(force = false) {
   }
 
   return sent;
+}
+
+function reconcileGuestPlayer(authoritativePlayer) {
+  const localPlayer = shared.gameState.players[1];
+  const now = performance.now();
+
+  /*
+   * If Player 2 predicted a hit, preserve the local respawn briefly
+   * while the host processes the same collision.
+   */
+  if (pendingGuestHitUntil > now) {
+    const hostHasRespawned =
+      Math.abs(authoritativePlayer.x - localPlayer.spawnX) < 12 &&
+      Math.abs(authoritativePlayer.y - localPlayer.spawnY) < 20 &&
+      authoritativePlayer.invulnerableUntil > 0;
+
+    if (hostHasRespawned) {
+      pendingGuestHitUntil = 0;
+    } else {
+      return;
+    }
+  } else {
+    pendingGuestHitUntil = 0;
+  }
+
+  const differenceX = authoritativePlayer.x - localPlayer.x;
+  const differenceY = authoritativePlayer.y - localPlayer.y;
+  const distance = Math.hypot(differenceX, differenceY);
+
+  if (distance > 110) {
+    const localReachedGoal = localPlayer.reachedGoal;
+    Object.assign(localPlayer, authoritativePlayer);
+
+    if (pendingGuestGoal && !authoritativePlayer.reachedGoal) {
+      localPlayer.reachedGoal = localReachedGoal;
+    }
+
+    jumpWasPressed[1] = shared.localInput.jump;
+    return;
+  }
+
+  localPlayer.x += differenceX * 0.18;
+  localPlayer.y += differenceY * 0.18;
+  localPlayer.vy += (authoritativePlayer.vy - localPlayer.vy) * 0.2;
+  localPlayer.onGround = authoritativePlayer.onGround;
+
+  if (authoritativePlayer.reachedGoal) {
+    localPlayer.reachedGoal = true;
+    pendingGuestGoal = false;
+  } else if (!pendingGuestGoal) {
+    localPlayer.reachedGoal = false;
+  }
+
+  localPlayer.invulnerableUntil = authoritativePlayer.invulnerableUntil;
+}
+
+function applyGuestPredictions(authoritativeState) {
+  for (const heartIndex of [...pendingGuestHearts]) {
+    if (authoritativeState.hearts[heartIndex]?.collected) {
+      pendingGuestHearts.delete(heartIndex);
+    } else {
+      /*
+       * Keep locally collected hearts hidden until the host confirms.
+       * The host should confirm once it simulates the same Player 2 input.
+       */
+      shared.gameState.hearts[heartIndex].collected = true;
+    }
+  }
+
+  if (pendingGuestGoal && !authoritativeState.players[1].reachedGoal) {
+    shared.gameState.players[1].reachedGoal = true;
+  } else if (authoritativeState.players[1].reachedGoal) {
+    pendingGuestGoal = false;
+  }
 }
 
 function handleNetworkMessage(rawMessage) {
@@ -658,9 +725,13 @@ function handleNetworkMessage(rawMessage) {
 
     if (!isHost && message.type === "game-state") {
       const receivedAt = performance.now();
+      const previousState = shared.gameState;
+      const predictedPlayer = previousState
+        ? { ...previousState.players[1] }
+        : { ...message.state.players[1] };
 
-      if (shared.gameState) {
-        previousNetworkState = shared.gameState;
+      if (previousState) {
+        previousNetworkState = previousState;
         const interval = receivedAt - networkStateReceivedAt;
 
         if (networkStateReceivedAt > 0 && interval > 0) {
@@ -669,6 +740,13 @@ function handleNetworkMessage(rawMessage) {
       }
 
       shared.gameState = message.state;
+
+      if (previousState) {
+        shared.gameState.players[1] = predictedPlayer;
+        reconcileGuestPlayer(message.state.players[1]);
+        applyGuestPredictions(message.state);
+      }
+
       networkStateReceivedAt = receivedAt;
 
       if (receivedAt - lastHudUpdate >= HUD_UPDATE_INTERVAL) {
@@ -689,6 +767,10 @@ function handleNetworkMessage(rawMessage) {
       shared.gameState = createInitialGameState();
       previousNetworkState = null;
       networkStateReceivedAt = 0;
+      jumpWasPressed = [false, false];
+      pendingGuestHearts.clear();
+      pendingGuestGoal = false;
+      pendingGuestHitUntil = 0;
       updateCamera(true);
       updateGameHud();
       $("victoryOverlay").style.display = "none";
@@ -711,8 +793,9 @@ function getRenderState(time) {
   ));
 
   const players = current.players.map((player, index) => {
-    const previous = previousNetworkState.players[index];
+    if (index === 1) return player;
 
+    const previous = previousNetworkState.players[index];
     if (!previous) return player;
 
     return {
@@ -724,7 +807,6 @@ function getRenderState(time) {
 
   const interpolatedHazards = current.hazards.map((hazard, index) => {
     const previous = previousNetworkState.hazards[index];
-
     if (!previous) return hazard;
 
     return {
@@ -733,11 +815,7 @@ function getRenderState(time) {
     };
   });
 
-  return {
-    ...current,
-    players,
-    hazards: interpolatedHazards
-  };
+  return { ...current, players, hazards: interpolatedHazards };
 }
 
 /* ============================================================
@@ -751,7 +829,6 @@ function updateGameHud() {
 
   const remaining = Math.max(0, 180 - Math.floor(shared.gameState.elapsed));
   $("timeLabel").textContent = `⏳ ${String(Math.floor(remaining / 60)).padStart(2,"0")}:${String(remaining % 60).padStart(2,"0")}`;
-
   $("heartLabel").textContent = `❤️ Hearts: ${collected} / 5`;
 
   const unlocked = collected === 5;
@@ -775,7 +852,7 @@ function updateGameHud() {
 }
 
 /* ============================================================
-   6. GAME PHYSICS
+   6. SHARED GAME RULES & PHYSICS
 ============================================================ */
 function movePlayer(player, controls, playerIndex, delta) {
   const speed = 245;
@@ -835,8 +912,46 @@ function getCompanionInput(player, leader) {
   };
 }
 
+function advanceHazards(state, delta) {
+  for (const hazard of state.hazards) {
+    hazard.x += hazard.speed * hazard.direction * delta * 60;
+
+    if (hazard.x > hazard.max || hazard.x < hazard.min) {
+      hazard.direction *= -1;
+      hazard.x = Math.max(hazard.min, Math.min(hazard.max, hazard.x));
+    }
+  }
+}
+
+function collectPlayerHearts(state, player, playerIndex) {
+  for (let index = 0; index < state.hearts.length; index++) {
+    const heart = state.hearts[index];
+    if (heart.collected) continue;
+
+    const dx = player.x + 15 - heart.x;
+    const dy = player.y + 17 - heart.y;
+
+    if (Math.hypot(dx, dy) < 28) {
+      heart.collected = true;
+
+      if (!isHost && playerIndex === 1) {
+        pendingGuestHearts.add(index);
+      }
+    }
+  }
+}
+
+function isPlayerAtGoal(player, state) {
+  const allHeartsCollected = state.hearts.every(heart => heart.collected);
+
+  return allHeartsCollected &&
+    player.x + 25 > goal.x &&
+    player.x < goal.x + goal.width &&
+    player.y + 34 > goal.y;
+}
+
 function loseLife(player, time) {
-  if (time < player.invulnerableUntil) return;
+  if (time < player.invulnerableUntil) return false;
 
   const state = shared.gameState;
   state.lives = Math.max(0, state.lives - 1);
@@ -847,8 +962,81 @@ function loseLife(player, time) {
     state.lost = true;
     showGameOver();
   }
+
+  return true;
 }
 
+function playerTouchesHazard(player, hazard) {
+  const dx = player.x + 15 - hazard.x;
+  const dy = player.y + 18 - hazard.y;
+  return Math.hypot(dx, dy) < hazard.radius + 13;
+}
+
+function updatePlayerInteractions(state, player, playerIndex, time) {
+  collectPlayerHearts(state, player, playerIndex);
+
+  for (const hazard of state.hazards) {
+    if (!playerTouchesHazard(player, hazard)) continue;
+
+    if (isHost) {
+      loseLife(player, time);
+    } else if (playerIndex === 1 && time >= player.invulnerableUntil) {
+      /*
+       * Predict the local hit immediately.
+       * Do not deduct shared lives here; Player 1 does that.
+       */
+      player.invulnerableUntil = time + 1200;
+      resetPlayerPosition(player);
+      pendingGuestHitUntil = time + 850;
+      jumpWasPressed[1] = shared.localInput.jump;
+    }
+  }
+
+  if (isPlayerAtGoal(player, state)) {
+    player.reachedGoal = true;
+
+    if (!isHost && playerIndex === 1) {
+      pendingGuestGoal = true;
+    }
+  }
+}
+
+/*
+ * Player 2's local simulation includes:
+ * - Platform collision
+ * - Falling/reset
+ * - Heart pickup
+ * - Enemy collision and local respawn prediction
+ * - Finish-line detection
+ *
+ * Shared lives and the official win/loss state remain host-owned.
+ */
+function updateGuestPrediction(delta, time) {
+  if (
+    isHost ||
+    !shared.connected ||
+    !shared.gameState ||
+    shared.gameState.won ||
+    shared.gameState.lost
+  ) return;
+
+  const state = shared.gameState;
+  const player = state.players[1];
+
+  movePlayer(player, shared.localInput, 1, delta);
+  advanceHazards(state, delta);
+  updatePlayerInteractions(state, player, 1, time);
+
+  if (state.hearts.every(heart => heart.collected) && isPlayerAtGoal(player, state)) {
+    player.reachedGoal = true;
+    pendingGuestGoal = true;
+  }
+}
+
+/*
+ * Player 1 owns the authoritative simulation for both players.
+ * Both characters use the same physics and interaction functions.
+ */
 function updateHostGame(delta, time) {
   if (!shared.connected || !isHost || !shared.gameState || shared.gameState.won || shared.gameState.lost) return;
 
@@ -870,49 +1058,10 @@ function updateHostGame(delta, time) {
 
   movePlayer(state.players[1], secondInput, 1, delta);
 
-  for (const hazard of state.hazards) {
-    hazard.x += hazard.speed * hazard.direction * delta * 60;
+  advanceHazards(state, delta);
 
-    if (hazard.x > hazard.max || hazard.x < hazard.min) {
-      hazard.direction *= -1;
-    }
-  }
-
-  for (const heart of state.hearts) {
-    if (heart.collected) continue;
-
-    for (const player of state.players) {
-      const dx = player.x + 15 - heart.x;
-      const dy = player.y + 17 - heart.y;
-
-      if (Math.hypot(dx, dy) < 28) {
-        heart.collected = true;
-        break;
-      }
-    }
-  }
-
-  const allHeartsCollected = state.hearts.every(heart => heart.collected);
-
-  for (const player of state.players) {
-    for (const hazard of state.hazards) {
-      const dx = player.x + 15 - hazard.x;
-      const dy = player.y + 18 - hazard.y;
-
-      if (Math.hypot(dx, dy) < hazard.radius + 13) {
-        loseLife(player, time);
-      }
-    }
-
-    if (
-      allHeartsCollected &&
-      player.x + 25 > goal.x &&
-      player.x < goal.x + goal.width &&
-      player.y + 34 > goal.y
-    ) {
-      player.reachedGoal = true;
-    }
-  }
+  updatePlayerInteractions(state, state.players[0], 0, time);
+  updatePlayerInteractions(state, state.players[1], 1, time);
 
   if (state.players.every(player => player.reachedGoal)) {
     state.won = true;
@@ -934,9 +1083,8 @@ function updateHostGame(delta, time) {
 }
 
 /* ============================================================
-   7. OPTIMIZED WORLD RENDERING
+   7. WORLD RENDERING
 ============================================================ */
-
 function drawBackground(time = 0) {
   const state = shared.gameState;
   const collected = state ? state.hearts.filter(heart => heart.collected).length : 0;
@@ -1071,7 +1219,6 @@ function drawPlatforms() {
     ctx.fillRect(platform.x, platform.y, platform.w, 6);
 
     ctx.fillStyle = "#b18a5d";
-
     for (let x = platform.x + 18; x < platform.x + platform.w - 8; x += 36) {
       ctx.fillRect(x, platform.y + 9, 18, 3);
     }
@@ -1174,7 +1321,6 @@ function drawHazard(hazard, time) {
   ctx.beginPath();
   ctx.ellipse(0, 0, radius * 0.39, radius * 0.19, 0, 0, Math.PI * 2);
   ctx.stroke();
-
   ctx.restore();
 
   ctx.fillStyle = "#68434a";
@@ -1232,7 +1378,6 @@ function drawTreehouse(unlocked) {
   const pulse = 0.5 + (Math.sin(performance.now() / 260) + 1) * 0.25;
 
   ctx.save();
-
   ctx.globalAlpha = unlocked ? 0.34 + pulse * 0.18 : 0.12;
   ctx.fillStyle = unlocked ? "#ff8fb8" : "#c58aa9";
   ctx.beginPath();
@@ -1317,7 +1462,6 @@ function drawTreehouse(unlocked) {
   ctx.fillText(unlocked ? "FINISH • OPEN" : "FINISH", x + 60, y - 4);
 
   ctx.fillStyle = unlocked ? "#ffd7a0" : "#b98aa2";
-
   for (let i = 0; i < 4; i++) {
     ctx.globalAlpha = 0.45 + (i % 2) * 0.2;
     ctx.beginPath();
@@ -1455,6 +1599,9 @@ function restartAdventure() {
   previousNetworkState = null;
   networkStateReceivedAt = 0;
   jumpWasPressed = [false, false];
+  pendingGuestHearts.clear();
+  pendingGuestGoal = false;
+  pendingGuestHitUntil = 0;
 
   camera.x = 0;
   camera.y = 0;
@@ -1483,10 +1630,6 @@ $("tryAgainBtn").addEventListener("click", () => {
 /* ============================================================
    9. INPUT & MULTIPLAYER CONTROL
 ============================================================ */
-
-/*
- * Update local controls and immediately send changes from Player 2.
- */
 function setInput(name, value) {
   if (shared.localInput[name] === value) return;
 
@@ -1551,9 +1694,7 @@ window.addEventListener("blur", () => {
   setInput("right", false);
   setInput("jump", false);
 
-  if (!isHost) {
-    sendPlayerInput(true);
-  }
+  if (!isHost) sendPlayerInput(true);
 });
 
 window.addEventListener("resize", resizeGameCanvas);
@@ -1569,10 +1710,15 @@ function gameLoop(time) {
 
   if (isHost) {
     updateHostGame(delta, time);
-  } else if (shared.connected && shared.channel && shared.channel.readyState === "open") {
-    // Only send periodic heartbeats as a fallback.
-    // Actual control changes are already sent immediately by setInput().
-    if (time - lastInputBroadcast >= INPUT_HEARTBEAT_INTERVAL) {
+  } else {
+    updateGuestPrediction(delta, time);
+
+    if (
+      shared.connected &&
+      shared.channel &&
+      shared.channel.readyState === "open" &&
+      time - lastInputBroadcast >= INPUT_HEARTBEAT_INTERVAL
+    ) {
       sendPlayerInput(true);
     }
   }
