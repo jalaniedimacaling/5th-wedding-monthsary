@@ -1,0 +1,638 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>A Journey Together 💗</title>
+<style>
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: linear-gradient(145deg, #211831, #493052);
+  color: #fff4f8;
+  font-family: Arial, sans-serif;
+}
+
+main {
+  max-width: 900px;
+  margin: auto;
+  padding: 20px;
+}
+
+h1, .subtitle { text-align: center; }
+
+h1 { color: #ff9fc5; }
+
+.panel {
+  background: #302341;
+  border: 1px solid #ffffff25;
+  border-radius: 16px;
+  padding: 18px;
+  margin: 16px 0;
+}
+
+h2 { margin-top: 0; font-size: 19px; }
+
+p, small { color: #dfcddd; }
+
+button {
+  background: #ff91b9;
+  color: #351b31;
+  border: none;
+  border-radius: 10px;
+  padding: 12px 16px;
+  font-weight: bold;
+  cursor: pointer;
+}
+
+button.secondary {
+  background: #57446b;
+  color: white;
+}
+
+button:disabled { opacity: .4; }
+
+textarea {
+  display: block;
+  width: 100%;
+  min-height: 100px;
+  margin: 8px 0;
+  padding: 10px;
+  border-radius: 9px;
+  background: #191325;
+  color: white;
+  border: 1px solid #776087;
+  font-size: 12px;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 14px;
+}
+
+#status {
+  color: #ffb5d0;
+  font-weight: bold;
+}
+
+canvas {
+  width: 100%;
+  display: block;
+  border-radius: 12px;
+  background: #241b3c;
+  touch-action: none;
+}
+
+.hud {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 10px;
+  font-weight: bold;
+}
+
+.controls {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 14px;
+}
+
+.control {
+  width: 65px;
+  height: 60px;
+  font-size: 23px;
+  background: #58446c;
+  color: white;
+  touch-action: none;
+}
+
+.jump {
+  width: 100px;
+  background: #ff91b9;
+  color: #351b31;
+}
+
+#message {
+  text-align: center;
+  color: #ffb5d0;
+  font-weight: bold;
+  min-height: 26px;
+  margin-top: 12px;
+}
+</style>
+</head>
+
+<body>
+<main>
+
+<h1>A Journey Together 💗</h1>
+<p class="subtitle">Two hearts. Two devices. One adventure.</p>
+
+<section class="panel">
+<h2>Connect your devices</h2>
+<p>
+No backend or database. Exchange the connection codes manually
+using Messenger, email, or another messaging app.
+</p>
+
+<div class="grid">
+
+<div>
+<h2>Player 1 — Create game</h2>
+<button id="create">Create connection</button>
+
+<p>Your connection offer:</p>
+<textarea id="offerOut" readonly></textarea>
+<button class="secondary" id="copyOffer">Copy offer</button>
+
+<p>Paste Player 2's answer:</p>
+<textarea id="answerIn"></textarea>
+<button id="connect">Connect</button>
+</div>
+
+<div>
+<h2>Player 2 — Join game</h2>
+
+<p>Paste Player 1's offer:</p>
+<textarea id="offerIn"></textarea>
+<button id="join">Generate answer</button>
+
+<p>Your connection answer:</p>
+<textarea id="answerOut" readonly></textarea>
+<button class="secondary" id="copyAnswer">Copy answer</button>
+</div>
+
+</div>
+
+<p id="status">Waiting for connection...</p>
+<small>
+Keep the game open on both devices while connecting.
+The connection codes are temporary and should be shared privately.
+</small>
+</section>
+
+<section class="panel">
+<div class="hud">
+<span id="player">Waiting for players</span>
+<span id="stars">⭐ 0 / 5</span>
+</div>
+
+<canvas id="game" width="900" height="500"></canvas>
+
+<div class="controls">
+<div>
+<button class="control" id="left">◀</button>
+<button class="control" id="right">▶</button>
+</div>
+<button class="control jump" id="jumpBtn">JUMP</button>
+</div>
+
+<div id="message">Connect both players to start your journey.</div>
+
+<button class="secondary" id="restart">Restart level</button>
+</section>
+
+</main>
+
+<script>
+(() => {
+"use strict";
+
+const $ = id => document.getElementById(id);
+
+let peer = null;
+let channel = null;
+let role = null;
+let connected = false;
+
+let input = { left: false, right: false, jump: false };
+let remote = { left: false, right: false, jump: false };
+
+const canvas = $("game");
+const ctx = canvas.getContext("2d");
+
+const WIDTH = 900;
+const HEIGHT = 500;
+
+const platforms = [
+  { x: 0, y: 460, w: 900, h: 40 },
+  { x: 120, y: 375, w: 150, h: 16 },
+  { x: 350, y: 300, w: 160, h: 16 },
+  { x: 600, y: 375, w: 150, h: 16 },
+  { x: 770, y: 260, w: 110, h: 16 }
+];
+
+const starLocations = [
+  { x: 190, y: 340 },
+  { x: 430, y: 265 },
+  { x: 670, y: 340 },
+  { x: 820, y: 225 },
+  { x: 500, y: 430 }
+];
+
+function newGame() {
+  return {
+    players: [
+      { x: 45, y: 410, vy: 0, onGround: false },
+      { x: 90, y: 410, vy: 0, onGround: false }
+    ],
+    stars: starLocations.map(s => ({
+      x: s.x,
+      y: s.y,
+      collected: false
+    })),
+    won: false
+  };
+}
+
+let state = newGame();
+
+function status(text) {
+  $("status").textContent = text;
+}
+
+function setMessage(text) {
+  $("message").textContent = text;
+}
+
+function makePeer() {
+  peer = new RTCPeerConnection({
+    iceServers: [
+      { urls: "stun:stun.l.google.com:19302" }
+    ]
+  });
+
+  peer.onconnectionstatechange = () => {
+    if (peer.connectionState === "connected") {
+      connected = true;
+      status("Connected! Enjoy your journey together 💗");
+      $("player").textContent =
+        role === "host" ? "Player 1" : "Player 2";
+      setMessage("Collect all five stars together!");
+    }
+
+    if (peer.connectionState === "failed") {
+      status("Connection failed. Try connecting again.");
+    }
+  };
+}
+
+function waitForIce() {
+  return new Promise(resolve => {
+    if (peer.iceGatheringState === "complete") {
+      resolve();
+      return;
+    }
+
+    const timeout = setTimeout(resolve, 15000);
+
+    peer.addEventListener("icegatheringstatechange", function check() {
+      if (peer.iceGatheringState === "complete") {
+        clearTimeout(timeout);
+        peer.removeEventListener(
+          "icegatheringstatechange", check
+        );
+        resolve();
+      }
+    });
+  });
+}
+
+function setupChannel() {
+  channel.onopen = () => {
+    connected = true;
+    status("Connected! Both players are ready 💗");
+  };
+
+  channel.onclose = () => {
+    connected = false;
+    status("Connection closed.");
+  };
+
+  channel.onmessage = event => {
+    try {
+      const data = JSON.parse(event.data);
+
+      if (role === "host" && data.type === "input") {
+        remote = data.input;
+      }
+
+      if (role === "guest" && data.type === "state") {
+        state = data.state;
+        updateHUD();
+      }
+
+      if (data.type === "restart" && role === "guest") {
+        state = newGame();
+      }
+
+    } catch (error) {
+      console.error(error);
+    }
+  };
+}
+
+function send(data) {
+  if (channel && channel.readyState === "open") {
+    channel.send(JSON.stringify(data));
+  }
+}
+
+$("create").onclick = async () => {
+  try {
+    role = "host";
+    makePeer();
+
+    channel = peer.createDataChannel("journey");
+    setupChannel();
+
+    const offer = await peer.createOffer();
+    await peer.setLocalDescription(offer);
+    status("Preparing connection offer...");
+
+    await waitForIce();
+
+    $("offerOut").value =
+      JSON.stringify(peer.localDescription);
+
+    status("Offer ready! Send it to Player 2.");
+  } catch (error) {
+    status("Error: " + error.message);
+  }
+};
+
+$("join").onclick = async () => {
+  try {
+    role = "guest";
+    makePeer();
+
+    peer.ondatachannel = event => {
+      channel = event.channel;
+      setupChannel();
+    };
+
+    const offer = JSON.parse($("offerIn").value);
+
+    await peer.setRemoteDescription(offer);
+
+    const answer = await peer.createAnswer();
+    await peer.setLocalDescription(answer);
+
+    status("Preparing answer...");
+
+    await waitForIce();
+
+    $("answerOut").value =
+      JSON.stringify(peer.localDescription);
+
+    status("Answer ready! Send it to Player 1.");
+  } catch (error) {
+    status("Error: " + error.message);
+  }
+};
+
+$("connect").onclick = async () => {
+  try {
+    const answer = JSON.parse($("answerIn").value);
+    await peer.setRemoteDescription(answer);
+    status("Connecting to Player 2...");
+  } catch (error) {
+    status("Invalid answer: " + error.message);
+  }
+};
+
+$("copyOffer").onclick = () => {
+  navigator.clipboard.writeText($("offerOut").value)
+    .then(() => setMessage("Offer copied!"));
+};
+
+$("copyAnswer").onclick = () => {
+  navigator.clipboard.writeText($("answerOut").value)
+    .then(() => setMessage("Answer copied!"));
+};
+
+function setControl(name, value) {
+  input[name] = value;
+}
+
+["left", "right", "jump"].forEach(name => {
+  const button = $(
+    name === "jump" ? "jumpBtn" : name
+  );
+
+  button.addEventListener("pointerdown", event => {
+    event.preventDefault();
+    button.setPointerCapture(event.pointerId);
+    setControl(name, true);
+  });
+
+  ["pointerup", "pointercancel", "lostpointercapture"].forEach(eventName => {
+    button.addEventListener(eventName, () => {
+      setControl(name, false);
+    });
+  });
+});
+
+window.addEventListener("keydown", event => {
+  const key = event.key.toLowerCase();
+
+  if (key === "a" || key === "arrowleft") input.left = true;
+  if (key === "d" || key === "arrowright") input.right = true;
+  if (key === "w" || key === "arrowup" || key === " ") input.jump = true;
+});
+
+window.addEventListener("keyup", event => {
+  const key = event.key.toLowerCase();
+
+  if (key === "a" || key === "arrowleft") input.left = false;
+  if (key === "d" || key === "arrowright") input.right = false;
+  if (key === "w" || key === "arrowup" || key === " ") input.jump = false;
+});
+
+window.addEventListener("blur", () => {
+  input = { left: false, right: false, jump: false };
+});
+
+function movePlayer(player, controls) {
+  const speed = 4;
+
+  player.x += controls.right ? speed : 0;
+  player.x -= controls.left ? speed : 0;
+
+  player.x = Math.max(0, Math.min(WIDTH - 32, player.x));
+
+  player.vy += 0.55;
+  player.y += player.vy;
+  player.onGround = false;
+
+  for (const platform of platforms) {
+    const overlaps =
+      player.x + 30 > platform.x &&
+      player.x < platform.x + platform.w;
+
+    const landed =
+      player.vy >= 0 &&
+      player.y + 34 >= platform.y &&
+      player.y + 34 - player.vy <= platform.y + 5;
+
+    if (overlaps && landed) {
+      player.y = platform.y - 34;
+      player.vy = 0;
+      player.onGround = true;
+    }
+  }
+
+  if (controls.jump && player.onGround) {
+    player.vy = -11;
+    player.onGround = false;
+  }
+
+  if (player.y > HEIGHT) {
+    player.x = 40;
+    player.y = 410;
+    player.vy = 0;
+  }
+}
+
+function updateHUD() {
+  const count = state.stars.filter(s => s.collected).length;
+
+  $("stars").textContent = `⭐ ${count} / 5`;
+
+  if (state.won) {
+    setMessage("We made it together! Every adventure is better with you. 💖");
+  }
+}
+
+function updateHost() {
+  if (!connected || role !== "host") return;
+
+  movePlayer(state.players[0], input);
+  movePlayer(state.players[1], remote);
+
+  for (const star of state.stars) {
+    if (star.collected) continue;
+
+    for (const player of state.players) {
+      const dx = player.x + 16 - star.x;
+      const dy = player.y + 16 - star.y;
+
+      if (Math.abs(dx) < 25 && Math.abs(dy) < 30) {
+        star.collected = true;
+      }
+    }
+  }
+
+  if (state.stars.every(s => s.collected)) {
+    state.won = true;
+  }
+
+  send({ type: "state", state });
+  updateHUD();
+}
+
+function draw() {
+  ctx.clearRect(0, 0, WIDTH, HEIGHT);
+
+  const gradient = ctx.createLinearGradient(0, 0, 0, HEIGHT);
+  gradient.addColorStop(0, "#44305f");
+  gradient.addColorStop(1, "#211832");
+
+  ctx.fillStyle = gradient;
+  ctx.fillRect(0, 0, WIDTH, HEIGHT);
+
+  ctx.fillStyle = "#ffe7b5";
+  ctx.beginPath();
+  ctx.arc(790, 85, 38, 0, Math.PI * 2);
+  ctx.fill();
+
+  for (const platform of platforms) {
+    ctx.fillStyle = "#9977a5";
+    ctx.fillRect(
+      platform.x, platform.y,
+      platform.w, platform.h
+    );
+
+    ctx.fillStyle = "#c6a1ce";
+    ctx.fillRect(platform.x, platform.y, platform.w, 5);
+  }
+
+  for (const star of state.stars) {
+    if (!star.collected) {
+      ctx.font = "30px Arial";
+      ctx.fillText("⭐", star.x - 15, star.y + 10);
+    }
+  }
+
+  state.players.forEach((player, index) => {
+    ctx.fillStyle = index === 0 ? "#ff83b2" : "#83d9ee";
+
+    ctx.beginPath();
+    ctx.roundRect(player.x, player.y, 30, 34, 8);
+    ctx.fill();
+
+    ctx.fillStyle = "#28162d";
+    ctx.beginPath();
+    ctx.arc(player.x + 10, player.y + 12, 2, 0, Math.PI * 2);
+    ctx.arc(player.x + 21, player.y + 12, 2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = "white";
+    ctx.font = "bold 13px Arial";
+    ctx.fillText(index + 1, player.x + 11, player.y - 7);
+  });
+
+  if (state.won) {
+    ctx.fillStyle = "#160e2acc";
+    ctx.fillRect(0, 0, WIDTH, HEIGHT);
+
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#fff0f6";
+    ctx.font = "bold 36px Arial";
+    ctx.fillText("We made it together! 💗", WIDTH / 2, 230);
+
+    ctx.font = "21px Arial";
+    ctx.fillText(
+      "Every adventure is better with you.",
+      WIDTH / 2, 275
+    );
+
+    ctx.textAlign = "left";
+  }
+}
+
+let lastInput = 0;
+let lastState = 0;
+
+function loop(time) {
+  if (role === "host") {
+    updateHost();
+  }
+
+  if (role === "guest" && connected && time - lastInput > 35) {
+    send({ type: "input", input });
+    lastInput = time;
+  }
+
+  draw();
+  requestAnimationFrame(loop);
+}
+
+$("restart").onclick = () => {
+  if (role === "host") {
+    state = newGame();
+    remote = { left: false, right: false, jump: false };
+    send({ type: "restart" });
+    updateHUD();
+  }
+};
+
+requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
